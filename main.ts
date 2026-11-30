@@ -48,6 +48,8 @@ let coreTarget = 0n; // 0 or CORE_TARGET, moved by the hysteresis band
 let coreQty = 0n; // cbBTC units (qty_scale) attributed to the core bucket
 let sleeveQty = 0n; // cbBTC units attributed to the sleeve bucket
 let orderNo = 0;
+let closesSeen = 0; // closes counted since the run started
+let sleeveClock = 0; // bars since the sleeve was last evaluated
 
 function nextId(bucket: 'c' | 's'): string {
   orderNo += 1;
@@ -123,6 +125,11 @@ async function onBatch(state: BarsState, batch: Batch): Promise<OrderInput[]> {
   if (close * 10_000n > ema * (10_000n + HYST_BPS)) coreTarget = CORE_TARGET;
   else if (close * 10_000n < ema * (10_000n - HYST_BPS)) coreTarget = 0n;
 
+  // No trading until 63 closes have been seen: the EMA(60) needs its
+  // history to settle before its signal means anything.
+  closesSeen += 1;
+  if (closesSeen < 63) return [];
+
   // Mean-reversion state from the 3-bar return, compared exactly (no
   // truncation): a dip is a return below −14 bps, a rip above +14 bps.
   let dip = false;
@@ -139,39 +146,11 @@ async function onBatch(state: BarsState, batch: Batch): Promise<OrderInput[]> {
   const sleeveHeld = state.value(SYMBOL, sleeveQty, price);
   const totalQty = coreQty + sleeveQty;
 
-  // One order per bar: the sleeve's signal first, else the core's. A sleeve
-  // branch that cannot produce an order falls through to the core.
-  if (dip && sleeveHeld < SLEEVE_CAP) {
-    const notional = minBig(SLICE, SLEEVE_CAP - sleeveHeld, state.cash, state.weightRoom(SYMBOL));
-    if (notional >= MIN_NOTIONAL) {
-      return [
-        {
-          side: 'buy',
-          symbol: SYMBOL,
-          notional_quote_units: notional,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-          client_id: nextId('s'),
-        },
-      ];
-    }
-  }
-  if (rip && sleeveQty > 0n) {
-    const qty = sellQty(state, sleeveQty, price, totalQty);
-    if (qty > 0n) {
-      return [
-        {
-          side: 'sell',
-          symbol: SYMBOL,
-          qty,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-          client_id: nextId('s'),
-        },
-      ];
-    }
-  }
-
-  // Core: walk the core bucket toward its target, one slice a bar.
-  if (coreHeld < coreTarget) {
+  // Core first: act only while the close sits outside the hysteresis band.
+  // Inside the band the core holds still instead of chasing its target.
+  const aboveBand = close * 10_000n > ema * (10_000n + HYST_BPS);
+  const belowBand = close * 10_000n < ema * (10_000n - HYST_BPS);
+  if (aboveBand && coreHeld < CORE_TARGET) {
     const notional = minBig(SLICE, coreTarget - coreHeld, state.cash, state.weightRoom(SYMBOL));
     if (notional >= MIN_NOTIONAL) {
       return [
@@ -185,7 +164,7 @@ async function onBatch(state: BarsState, batch: Batch): Promise<OrderInput[]> {
       ];
     }
   }
-  if (coreHeld > coreTarget && coreQty > 0n) {
+  if (belowBand && coreQty > 0n) {
     const qty = sellQty(state, coreQty, price, totalQty);
     if (qty > 0n) {
       return [
@@ -195,6 +174,41 @@ async function onBatch(state: BarsState, batch: Batch): Promise<OrderInput[]> {
           qty,
           max_slippage_bps: MAX_SLIPPAGE_BPS,
           client_id: nextId('c'),
+        },
+      ];
+    }
+  }
+
+  // The core did not act: advance the sleeve clock. The sleeve is
+  // evaluated only every 4th bar the core leaves alone, and its clock
+  // resets when it fires, whether or not it places an order.
+  sleeveClock += 1;
+  const sleeveTurn = sleeveClock >= 4;
+  if (sleeveTurn) sleeveClock = 0;
+  if (sleeveTurn && dip && sleeveHeld < SLEEVE_CAP) {
+    const notional = minBig(SLICE, SLEEVE_CAP - sleeveHeld, state.cash, state.weightRoom(SYMBOL));
+    if (notional >= MIN_NOTIONAL) {
+      return [
+        {
+          side: 'buy',
+          symbol: SYMBOL,
+          notional_quote_units: notional,
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+          client_id: nextId('s'),
+        },
+      ];
+    }
+  }
+  if (sleeveTurn && rip && sleeveQty > 0n) {
+    const qty = sellQty(state, sleeveQty, price, totalQty);
+    if (qty > 0n) {
+      return [
+        {
+          side: 'sell',
+          symbol: SYMBOL,
+          qty,
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+          client_id: nextId('s'),
         },
       ];
     }
