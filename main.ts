@@ -27,6 +27,17 @@
 //     (105), thr 12 -> +$9.18 (103), thr 14 -> +$10.03 (101), thr 20 -> +$9.44
 //     (97). The curve peaks at 14 bps, so the sleeve only fires on real dips and
 //     rips; every variant stayed deterministic with max drawdown under 1.5%.
+//     Out-of-sample check (split-half validation: grade-local on two 720-bar
+//     half-window kits cut from the same dev dataset): half 1 (bars 0-719)
+//     loses for every threshold, half 2 (bars 720-1439) wins for every
+//     threshold — the market regime moves PnL by ~$15-18, the threshold only
+//     by ~$3-4. thr 14 is the best threshold on the losing half (-$5.43 vs
+//     -$6.04 next best) and mid-pack on the winning half (+$9.84 vs +$12.29
+//     best), so it maximizes the worst-half PnL (maximin: thr 6 -$8.17,
+//     thr 8 -$8.84, thr 10 -$6.17, thr 12 -$6.04, thr 14 -$5.43,
+//     thr 20 -$6.15). No threshold rescues the losing half, so the choice
+//     is not a knife-edge fit to one window; thr 14 is kept because it is
+//     the most robust across halves, not only the full-window maximum.
 
 import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
